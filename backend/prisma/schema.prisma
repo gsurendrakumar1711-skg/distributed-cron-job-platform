@@ -1,0 +1,56 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Job {
+  id          String      @id @default(cuid())
+  name        String
+  cronExpr    String
+
+  // New: job can be WEBHOOK or LOG_MESSAGE
+  type        String      @default("WEBHOOK")
+
+  // For WEBHOOK jobs
+  url         String?
+  method      String      @default("POST")
+  headers     Json?
+  body        Json?
+
+  // For LOG_MESSAGE jobs
+  message     String?
+
+  timeout     Int         @default(30000)
+  maxRetries  Int         @default(3)
+  status      String      @default("ACTIVE")
+  nextRunAt   DateTime
+  lastRunAt   DateTime?
+  executions  Execution[]
+  createdAt   DateTime    @default(now())
+
+  @@index([nextRunAt, status])
+}
+
+model Execution {
+  id         String    @id @default(cuid())
+  jobId      String
+  job        Job       @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  status     String
+  startedAt  DateTime  @default(now())
+  finishedAt DateTime?
+  duration   Int?
+  attempt    Int       @default(1)
+  statusCode Int?
+
+  // New: better readable output
+  output     String?
+
+  response   String?
+  error      String?
+
+  @@index([jobId, startedAt])
+}
