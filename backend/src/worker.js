@@ -2,6 +2,7 @@ import { Worker } from 'bullmq';
 import axios from 'axios';
 import dotenv from 'dotenv';
 import { prisma } from './db.js';
+import { sendJobNotification } from './email.js';
 
 dotenv.config();
 
@@ -21,7 +22,9 @@ const worker = new Worker(
       where: { id: jobId },
     });
 
-    if (!dbJob || dbJob.status !== 'ACTIVE') return;
+    if (!dbJob || dbJob.status !== 'ACTIVE') {
+      return;
+    }
 
     const execution = await prisma.execution.create({
       data: {
@@ -31,12 +34,21 @@ const worker = new Worker(
       },
     });
 
-    console.log(`▶️ Executing: ${dbJob.name} (${dbJob.type})`);
+    console.log(`▶️ Executing: ${dbJob.name} (${dbJob.jobType}) attempt ${execution.attempt}`);
+
     const start = Date.now();
 
     try {
-      if (dbJob.type === 'LOG_MESSAGE') {
-        const output = dbJob.message || 'No message provided';
+      if (dbJob.jobType === 'EMAIL') {
+        const emailResult = await sendJobNotification({
+          to: dbJob.emailTo,
+          subject: dbJob.emailSubject,
+          message: dbJob.emailMessage,
+        });
+
+        if (!emailResult.sent) {
+          throw new Error(emailResult.reason);
+        }
 
         await prisma.execution.update({
           where: { id: execution.id },
@@ -44,63 +56,102 @@ const worker = new Worker(
             status: 'SUCCESS',
             finishedAt: new Date(),
             duration: Date.now() - start,
-            output,
-            response: output,
+            statusCode: 200,
+            response: 'Scheduled email sent successfully',
           },
         });
 
-        console.log(`✅ LOG_MESSAGE Success: ${output}`);
+        console.log(`✅ Email sent: ${dbJob.name}`);
         return;
       }
 
-      if (dbJob.type === 'WEBHOOK') {
-        const res = await axios({
-          url: dbJob.url,
-          method: dbJob.method,
-          headers: dbJob.headers || {},
-          data: dbJob.body,
-          timeout: dbJob.timeout,
-        });
+      const res = await axios({
+        url: dbJob.url,
+        method: dbJob.method,
+        headers: dbJob.headers || {},
+        data: dbJob.body,
+        timeout: dbJob.timeout,
+      });
 
-        const output = `Webhook executed successfully with status ${res.status}`;
-
-        await prisma.execution.update({
-          where: { id: execution.id },
-          data: {
-            status: 'SUCCESS',
-            finishedAt: new Date(),
-            duration: Date.now() - start,
-            statusCode: res.status,
-            output,
-            response: JSON.stringify(res.data).slice(0, 5000),
-          },
-        });
-
-        console.log(`✅ WEBHOOK Success: ${dbJob.name} (${res.status})`);
-        return;
-      }
-
-      throw new Error(`Unsupported job type: ${dbJob.type}`);
-    } catch (err) {
-      const isTimeout = err.code === 'ECONNABORTED';
-
-      await prisma.execution.update({
+      const updatedExecution = await prisma.execution.update({
         where: { id: execution.id },
         data: {
-          status: isTimeout ? 'TIMEOUT' : 'FAILED',
+          status: 'SUCCESS',
+          finishedAt: new Date(),
+          duration: Date.now() - start,
+          statusCode: res.status,
+          response: JSON.stringify(res.data).slice(0, 5000),
+        },
+      });
+
+      if (dbJob.notifyEmail && dbJob.notifyOnSuccess) {
+        await sendJobNotification({
+          to: dbJob.notifyEmail,
+          subject: `Cron Job Success - ${dbJob.name}`,
+          message: `
+Your scheduled HTTP job executed successfully.
+
+Job Name: ${dbJob.name}
+Job Type: ${dbJob.jobType}
+Status: SUCCESS
+Status Code: ${res.status}
+Duration: ${updatedExecution.duration} ms
+Attempt: ${updatedExecution.attempt}
+Time: ${new Date().toLocaleString()}
+          `,
+        });
+      }
+
+      console.log(`✅ Success: ${dbJob.name} (${res.status})`);
+    } catch (err) {
+      const isTimeout = err.code === 'ECONNABORTED';
+      const status = isTimeout ? 'TIMEOUT' : 'FAILED';
+
+      const updatedExecution = await prisma.execution.update({
+        where: { id: execution.id },
+        data: {
+          status,
           finishedAt: new Date(),
           duration: Date.now() - start,
           statusCode: err.response?.status,
-          output: err.message,
           error: err.message,
         },
       });
 
-      console.log(`❌ Failed: ${dbJob.name} — ${err.message}`);
+      if (dbJob.jobType === 'HTTP') {
+        const shouldNotify =
+          dbJob.notifyEmail &&
+          ((status === 'FAILED' && dbJob.notifyOnFailure) ||
+            (status === 'TIMEOUT' && dbJob.notifyOnTimeout));
+
+        if (shouldNotify) {
+          await sendJobNotification({
+            to: dbJob.notifyEmail,
+            subject: `Cron Job ${status} - ${dbJob.name}`,
+            message: `
+Your scheduled HTTP job execution has an issue.
+
+Job Name: ${dbJob.name}
+Job Type: ${dbJob.jobType}
+Status: ${status}
+Error: ${err.message}
+Attempt: ${updatedExecution.attempt}
+Duration: ${updatedExecution.duration} ms
+Time: ${new Date().toLocaleString()}
+            `,
+          });
+        }
+      }
+
+      console.log(`❌ ${status}: ${dbJob.name} — ${err.message}`);
+
       throw err;
     }
   },
-  { connection, concurrency: 10 }
+  {
+    connection,
+    concurrency: 10,
+  }
 );
 
 worker.on('failed', (job, err) => {
