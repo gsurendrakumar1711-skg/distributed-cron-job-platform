@@ -7,32 +7,56 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
+model User {
+  id        String   @id @default(cuid())
+  name      String
+  email     String   @unique
+  password  String
+  role      String   @default("USER")
+  jobs      Job[]
+  createdAt DateTime @default(now())
+}
+
 model Job {
-  id          String      @id @default(cuid())
-  name        String
-  cronExpr    String
+  id              String      @id @default(cuid())
+  name            String
+  cronExpr        String
 
-  // New: job can be WEBHOOK or LOG_MESSAGE
-  type        String      @default("WEBHOOK")
+  // Job type: HTTP or EMAIL
+  jobType         String      @default("HTTP")
 
-  // For WEBHOOK jobs
-  url         String?
-  method      String      @default("POST")
-  headers     Json?
-  body        Json?
+  // HTTP/Webhook job fields
+  url             String?
+  method          String      @default("POST")
+  headers         Json?
+  body            Json?
+  timeout         Int         @default(30000)
 
-  // For LOG_MESSAGE jobs
-  message     String?
+  // Scheduled email job fields
+  emailTo         String?
+  emailSubject    String?
+  emailMessage    String?
 
-  timeout     Int         @default(30000)
-  maxRetries  Int         @default(3)
-  status      String      @default("ACTIVE")
-  nextRunAt   DateTime
-  lastRunAt   DateTime?
-  executions  Execution[]
-  createdAt   DateTime    @default(now())
+  maxRetries      Int         @default(3)
+  status          String      @default("ACTIVE")
+  nextRunAt       DateTime
+  lastRunAt       DateTime?
+
+  // Notification settings for HTTP jobs
+  notifyEmail     String?
+  notifyOnSuccess Boolean     @default(false)
+  notifyOnFailure Boolean     @default(true)
+  notifyOnTimeout Boolean     @default(true)
+
+  userId          String
+  user            User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  executions      Execution[]
+  createdAt       DateTime    @default(now())
 
   @@index([nextRunAt, status])
+  @@index([userId])
+  @@index([jobType])
 }
 
 model Execution {
@@ -45,10 +69,6 @@ model Execution {
   duration   Int?
   attempt    Int       @default(1)
   statusCode Int?
-
-  // New: better readable output
-  output     String?
-
   response   String?
   error      String?
 
